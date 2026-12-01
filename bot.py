@@ -59,6 +59,7 @@ class ReactionRoleBot(discord.Client):
         intents.emojis_and_stickers = True
         super().__init__(intents=intents)
         self.guild_id = guild_id
+        self.gateway_connected = False
         self.database = database
         self.tree = app_commands.CommandTree(self)
         self.locks = [asyncio.Lock() for _ in range(64)]
@@ -194,6 +195,7 @@ class ReactionRoleBot(discord.Client):
             await self.refresh_member_counter(guild, channel, channel_id)
 
     async def close(self):
+        self.gateway_connected = False
         pending = []
         for loop in (self.member_counter_loop, self.remove_existing_unregistered_reactions):
             task = loop.get_task()
@@ -215,11 +217,21 @@ class ReactionRoleBot(discord.Client):
         await self.tree.sync(guild=guild)
 
     async def on_ready(self) -> None:
+        self.gateway_connected = True
         LOG.info("ログイン完了: %s / サーバーID %d", self.user, self.guild_id)
         if not self.member_counter_loop.is_running():
             self.member_counter_loop.start()
         if not self.remove_existing_unregistered_reactions.is_running():
             self.remove_existing_unregistered_reactions.start()
+
+    async def on_disconnect(self) -> None:
+        if self.gateway_connected:
+            LOG.info("Discordゲートウェイとの接続が切れました。")
+        self.gateway_connected = False
+
+    async def on_resumed(self) -> None:
+        self.gateway_connected = True
+        LOG.info("Discordゲートウェイとの接続が復帰しました。")
 
     @tasks.loop(count=1)
     async def remove_existing_unregistered_reactions(self) -> None:

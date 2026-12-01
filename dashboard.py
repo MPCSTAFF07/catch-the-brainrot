@@ -137,23 +137,39 @@ class BotManager:
 
     def run(self):
         asyncio.set_event_loop(self.loop)
-        self.loop.create_task(self.restore())
+        self.loop.create_task(self.supervise_gateway())
         self.loop.create_task(self.announcement_worker())
         self.loop.run_forever()
 
-    async def restore(self):
-        async with self.lock:
-            if self.settings:
-                try:
-                    await asyncio.wait_for(self.replace(self.settings, save=False), timeout=25)
-                except Exception as error:
-                    LOG.warning("Botの初回接続に失敗しました: %s", type(error).__name__)
+    async def supervise_gateway(self):
+        loop = asyncio.get_running_loop()
+        retry_at = 0.0
+        retry_delay = 5
+        while True:
+            async with self.lock:
+                if not self.settings or (self.bot is not None and self.bot.gateway_connected):
+                    retry_at = 0.0
+                    retry_delay = 5
+                elif (self.gateway is None or self.gateway.done()) and loop.time() >= retry_at:
+                    if self.gateway is not None:
+                        LOG.info("Discord Botの接続を再開します。")
+                    try:
+                        await asyncio.wait_for(self.replace(self.settings, save=False), timeout=25)
+                    except Exception as error:
+                        LOG.warning("Discord Botの接続に失敗しました: %s / 次の試行まで %s 秒", type(error).__name__, retry_delay)
+                    retry_at = loop.time() + retry_delay
+                    retry_delay = min(retry_delay * 2, 120)
+            await asyncio.sleep(5)
 
     async def connect_gateway(self, bot):
         try:
             await bot.connect(reconnect=True)
+        except discord.ConnectionClosed as error:
+            LOG.warning("Discordゲートウェイ接続終了: code=%s", error.code)
         except Exception as error:
             LOG.warning("Discordゲートウェイ接続終了: %s", type(error).__name__)
+        finally:
+            bot.gateway_connected = False
 
     async def replace(self, settings, *, save):
         guild_id = settings["guild_id"]
@@ -161,29 +177,33 @@ class BotManager:
         if guild_id == self.legacy_guild and (ROOT / "reaction_roles.sqlite3").exists():
             database_path = ROOT / "reaction_roles.sqlite3"
         database = sqlite3.connect(database_path)
-        bot = ReactionRoleBot(int(guild_id), database)
-        bot.tree.add_command(ReactionRoleCommands(bot))
+        bot = None
         try:
+            bot = ReactionRoleBot(int(guild_id), database)
+            bot.tree.add_command(ReactionRoleCommands(bot))
             await bot.login(settings["token"])
             if save:
                 write_settings(BOT_FILE, settings)
+            old_bot, old_gateway = self.bot, self.gateway
+            if old_bot is not None:
+                await old_bot.close()
+                await asyncio.gather(old_gateway, return_exceptions=True)
+                old_bot.database.close()
         except BaseException:
-            await bot.close()
-            database.close()
+            try:
+                if bot is not None:
+                    await bot.close()
+            finally:
+                database.close()
             raise
 
-        old_bot, old_gateway = self.bot, self.gateway
-        if old_bot is not None:
-            await old_bot.close()
-            await asyncio.gather(old_gateway, return_exceptions=True)
-            old_bot.database.close()
         self.settings = settings
         self.bot = bot
         self.gateway = asyncio.create_task(self.connect_gateway(bot))
 
     async def announce_next_offer(self):
         bot = self.bot
-        guild = bot.get_guild(bot.guild_id) if bot and bot.is_ready() else None
+        guild = bot.get_guild(bot.guild_id) if bot and bot.gateway_connected else None
         if guild is None or guild.unavailable:
             return
         target = await asyncio.to_thread(self.announcements.destination)
@@ -211,7 +231,7 @@ class BotManager:
 
     async def create_trade_channel(self, form):
         bot = self.bot
-        guild = bot.get_guild(bot.guild_id) if bot and bot.is_ready() else None
+        guild = bot.get_guild(bot.guild_id) if bot and bot.gateway_connected else None
         if guild is None or guild.unavailable or guild.me is None:
             raise ValueError("BotをDiscordサーバーに接続してから承認してください。")
         if not guild.me.guild_permissions.manage_channels:
@@ -269,7 +289,7 @@ class BotManager:
 
     async def archive_trade_channel(self, form):
         bot = self.bot
-        guild = bot.get_guild(bot.guild_id) if bot and bot.is_ready() else None
+        guild = bot.get_guild(bot.guild_id) if bot and bot.gateway_connected else None
         if guild is None or guild.unavailable or guild.me is None or str(guild.id) != form["guild_id"]:
             raise ValueError("取引チャンネルのあるDiscordサーバーにBotを接続してください。")
         _, completed_id = bot.trade_categories()
@@ -295,7 +315,7 @@ class BotManager:
 
     async def server_membership(self, user_id):
         bot = self.bot
-        guild = bot.get_guild(bot.guild_id) if bot and bot.is_ready() else None
+        guild = bot.get_guild(bot.guild_id) if bot and bot.gateway_connected else None
         invite_url = self.settings.get("invite_url", "")
         if guild is None or guild.unavailable:
             return {"status": "unavailable", "invite_url": invite_url}
@@ -367,7 +387,7 @@ class BotManager:
                     raise ValueError("指定したサーバーにBotを招待し、サーバーIDを確認してください。") from error
 
             bot = self.bot
-            guild = bot.get_guild(bot.guild_id) if bot and bot.is_ready() else None
+            guild = bot.get_guild(bot.guild_id) if bot and bot.gateway_connected else None
             if action == "server_invite_save":
                 raw = form.get("invite_url", "").strip()
                 updated = dict(self.settings)
