@@ -52,7 +52,9 @@ def emoji_key(emoji: str | discord.Emoji | discord.PartialEmoji) -> str:
 
 
 class ReactionRoleBot(discord.Client):
-    def __init__(self, guild_id: int, database: sqlite3.Connection):
+    def __init__(
+        self, guild_id: int, database: sqlite3.Connection, *, command_syncs: set[tuple[int, int]] | None = None,
+    ):
         intents = discord.Intents.none()
         intents.guilds = True
         intents.guild_reactions = True
@@ -60,6 +62,7 @@ class ReactionRoleBot(discord.Client):
         super().__init__(intents=intents)
         self.guild_id = guild_id
         self.gateway_connected = False
+        self.command_syncs = command_syncs if command_syncs is not None else set()
         self.database = database
         self.tree = app_commands.CommandTree(self)
         self.locks = [asyncio.Lock() for _ in range(64)]
@@ -197,7 +200,7 @@ class ReactionRoleBot(discord.Client):
     async def close(self):
         self.gateway_connected = False
         pending = []
-        for loop in (self.member_counter_loop, self.remove_existing_unregistered_reactions):
+        for loop in (self.member_counter_loop, self.remove_existing_unregistered_reactions, self.sync_guild_commands):
             task = loop.get_task()
             if task is not None:
                 loop.cancel()
@@ -214,11 +217,12 @@ class ReactionRoleBot(discord.Client):
     async def setup_hook(self) -> None:
         guild = discord.Object(id=self.guild_id)
         self.tree.copy_global_to(guild=guild)
-        await self.tree.sync(guild=guild)
 
     async def on_ready(self) -> None:
         self.gateway_connected = True
         LOG.info("ログイン完了: %s / サーバーID %d", self.user, self.guild_id)
+        if not self.sync_guild_commands.is_running():
+            self.sync_guild_commands.start()
         if not self.member_counter_loop.is_running():
             self.member_counter_loop.start()
         if not self.remove_existing_unregistered_reactions.is_running():
@@ -232,6 +236,20 @@ class ReactionRoleBot(discord.Client):
     async def on_resumed(self) -> None:
         self.gateway_connected = True
         LOG.info("Discordゲートウェイとの接続が復帰しました。")
+
+    @tasks.loop(count=1)
+    async def sync_guild_commands(self) -> None:
+        if self.application_id is None:
+            return
+        key = (self.application_id, self.guild_id)
+        if key in self.command_syncs:
+            return
+        try:
+            await self.tree.sync(guild=discord.Object(id=self.guild_id))
+        except discord.HTTPException as error:
+            LOG.warning("スラッシュコマンドを同期できませんでした: status=%s", error.status)
+        else:
+            self.command_syncs.add(key)
 
     @tasks.loop(count=1)
     async def remove_existing_unregistered_reactions(self) -> None:

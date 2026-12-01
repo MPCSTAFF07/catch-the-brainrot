@@ -128,6 +128,7 @@ class BotManager:
         self.lock = asyncio.Lock()
         self.bot = None
         self.gateway = None
+        self.command_syncs: set[tuple[int, int]] = set()
         self.settings = read_settings(BOT_FILE)
         self.announcements = TradeAnnouncements(TRADE_DB)
         legacy = dotenv_values(ROOT / ".env")
@@ -179,7 +180,7 @@ class BotManager:
         database = sqlite3.connect(database_path)
         bot = None
         try:
-            bot = ReactionRoleBot(int(guild_id), database)
+            bot = ReactionRoleBot(int(guild_id), database, command_syncs=self.command_syncs)
             bot.tree.add_command(ReactionRoleCommands(bot))
             await bot.login(settings["token"])
             if save:
@@ -379,12 +380,13 @@ class BotManager:
                 updated = {"guild_id": guild_id, "token": token}
                 if guild_id == self.settings.get("guild_id") and self.settings.get("invite_url"):
                     updated["invite_url"] = self.settings["invite_url"]
-                try:
-                    await asyncio.wait_for(self.replace(updated, save=True), timeout=25)
-                except discord.LoginFailure as error:
-                    raise ValueError("DiscordがBotトークンを認証できませんでした。") from error
-                except discord.Forbidden as error:
-                    raise ValueError("指定したサーバーにBotを招待し、サーバーIDを確認してください。") from error
+                if updated != self.settings or self.bot is None or not self.bot.gateway_connected:
+                    try:
+                        await asyncio.wait_for(self.replace(updated, save=True), timeout=25)
+                    except discord.LoginFailure as error:
+                        raise ValueError("DiscordがBotトークンを認証できませんでした。") from error
+                    except discord.Forbidden as error:
+                        raise ValueError("指定したサーバーにBotを招待し、サーバーIDを確認してください。") from error
 
             bot = self.bot
             guild = bot.get_guild(bot.guild_id) if bot and bot.gateway_connected else None
